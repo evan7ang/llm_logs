@@ -49,6 +49,17 @@
   .meta-row { display:flex; gap:18px; flex-wrap:wrap; margin-bottom:10px; }
   .meta-row .k { color:var(--muted); } .meta-row .v { color:var(--text); }
   .auto-refresh { font-size:11px; color:var(--muted); display:flex; align-items:center; gap:6px; }
+  .table-wrap { overflow-x:auto; border-radius:10px; }
+  .tag.hint-on { background:rgba(52,199,89,.15); color:var(--green); }
+  .tag.hint-off { background:rgba(139,147,164,.15); color:var(--muted); }
+  .tag.grp { background:rgba(79,140,255,.12); color:var(--accent); }
+  .tag.inst { background:rgba(255,176,46,.15); color:var(--amber); }
+  .compare { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:12px; }
+  .compare-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .compare-head select, .compare-head input { background:var(--panel2); border:1px solid var(--border); color:var(--text); border-radius:6px; padding:6px 10px; font-size:12px; }
+  .compare table { border-radius:8px; }
+  .compare td.num, .compare th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .delta.pos { color:var(--green); } .delta.neg { color:var(--red); }
   .spin { animation:spin 1s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }
   .config-editor { width:100%; height:460px; background:#0b0d12; border:1px solid var(--border); border-radius:8px;
     color:#e6e9ef; padding:12px; font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
@@ -81,6 +92,64 @@
       <div class="card"><div class="label">错误率</div><div class="value" :class="stats.error_rate>5?'':'ok'">{{stats.error_rate}}%</div><div class="sub">{{errCount}} 次错误</div></div>
     </div>
 
+    <div class="compare">
+      <div class="compare-head">
+        <strong>对照实验对比</strong>
+        <label class="muted">分组维度
+          <select v-model="cmp.group_by" @change="loadCompare">
+            <option value="experiment_group">实验组</option>
+            <option value="agent_hint_enabled">agent-hint 开关</option>
+            <option value="instance_id">推理实例</option>
+            <option value="session_source">会话来源</option>
+          </select>
+        </label>
+        <label class="muted">时间范围(小时) <input type="number" v-model.number="cmp.hours" min="1" max="720" style="width:70px"/></label>
+        <label class="muted">基线组
+          <select v-model="cmp.baseline">
+            <option value="">无</option>
+            <option v-for="g in cmp.groups" :key="g.group" :value="g.group">{{g.group}}</option>
+          </select>
+        </label>
+        <button class="btn btn-primary" @click="loadCompare">查询对比</button>
+        <span v-if="cmp.loading" class="muted spin">⟳</span>
+        <span class="muted" style="margin-left:auto;font-size:11px;">P50/P90/P95/P99 为延迟分位；缓存命中=缓存 tokens/输入 tokens</span>
+      </div>
+      <div class="table-wrap" v-if="cmp.groups.length">
+        <table>
+          <thead><tr>
+            <th>组</th><th class="num">请求</th><th class="num">会话</th><th class="num">错误%</th>
+            <th class="num">耗时avg</th><th class="num">P50</th><th class="num">P90</th><th class="num">P95</th><th class="num">P99</th>
+            <th class="num">首Token avg</th><th class="num">首Token P95</th><th class="num">首Token P99</th>
+            <th class="num">输入</th><th class="num">输出</th><th class="num">缓存命中</th><th class="num">命中率</th><th class="num">Prefill</th>
+            <th>实例分布</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="g in cmp.groups" :key="g.group">
+              <td><span class="tag grp">{{g.group}}</span></td>
+              <td class="num">{{fmtNum(g.requests)}}</td>
+              <td class="num">{{fmtNum(g.sessions)}}</td>
+              <td class="num">{{g.error_rate}}%</td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.avg))}} ms <span v-if="delta(g,'latency_ms','avg')!=null" class="delta" :class="deltaClass(g,'latency_ms','avg')">({{delta(g,'latency_ms','avg')}}%)</span></td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.p50))}}</td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.p90))}}</td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.p95))}}</td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.p99))}}</td>
+              <td class="num">{{fmtNum(Math.round(g.ttft_ms.avg))}} ms</td>
+              <td class="num">{{fmtNum(Math.round(g.ttft_ms.p95))}}</td>
+              <td class="num">{{fmtNum(Math.round(g.ttft_ms.p99))}}</td>
+              <td class="num">{{fmtNum(g.prompt_tokens)}}</td>
+              <td class="num">{{fmtNum(g.completion_tokens)}}</td>
+              <td class="num">{{fmtNum(g.cached_tokens)}}</td>
+              <td class="num">{{g.cache_hit_ratio}}%</td>
+              <td class="num">{{fmtNum(g.prefill_tokens)}}</td>
+              <td class="muted">{{fmtInstances(g.instances)}}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="muted" style="padding:8px 2px;font-size:12px;">点击“查询对比”加载聚合指标</div>
+    </div>
+
     <div class="filters">
       <label>关键词 <input v-model="filters.keyword" placeholder="搜索请求/响应" @keyup.enter="search" style="width:160px"/></label>
       <label>来源IP <input v-model="filters.source_ip" placeholder="如 192.168.1.5" style="width:130px"/></label>
@@ -92,6 +161,12 @@
         <select v-model="filters.is_stream"><option value="">全部</option><option value="true">流式</option><option value="false">阻塞</option></select>
       </label>
       <label>路由 <input v-model="filters.route_name" placeholder="" style="width:100px"/></label>
+      <label>agent-hint
+        <select v-model="filters.agent_hint_enabled"><option value="">全部</option><option value="true">开</option><option value="false">关</option></select>
+      </label>
+      <label>实验组 <input v-model="filters.experiment_group" placeholder="如 SESS-COFF" style="width:110px"/></label>
+      <label>实例 <input v-model="filters.instance_id" placeholder="如 1" style="width:60px"/></label>
+      <label>session <input v-model="filters.session_id" placeholder="会话ID" style="width:130px"/></label>
       <button class="btn btn-primary" @click="search">查询</button>
       <button class="btn" @click="resetFilters">重置</button>
       <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
@@ -104,11 +179,13 @@
       </div>
     </div>
 
+    <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          <th>ID</th><th>时间</th><th>模型</th><th>session_id</th><th>parent_session_id</th>
-          <th>模式</th><th>状态</th><th>耗时</th><th>首Token</th><th>输入</th><th>输出</th><th>缓存命中</th><th>推理</th><th>总计</th>
+          <th>ID</th><th>时间</th><th>模型</th><th>session_id</th><th>parent_session_id</th><th>agent-hint</th>
+          <th>实验组</th><th>实例</th>
+          <th>模式</th><th>状态</th><th>耗时</th><th>首Token</th><th>输入</th><th>输出</th><th>缓存命中</th><th>Prefill</th><th>推理</th><th>总计</th>
         </tr>
       </thead>
       <tbody>
@@ -118,6 +195,9 @@
           <td>{{r.model || '-'}}</td>
           <td class="muted sid" :title="r.session_id">{{shortSid(r.session_id)}}</td>
           <td class="muted sid" :title="r.parent_session_id">{{shortSid(r.parent_session_id)}}</td>
+          <td><span class="tag" :class="hintClass(r.agent_hint_enabled)">{{hintLabel(r.agent_hint_enabled)}}</span></td>
+          <td class="muted"><span class="tag grp" v-if="r.experiment_group">{{r.experiment_group}}</span><span v-else>-</span></td>
+          <td class="muted"><span class="tag inst" v-if="r.instance_id!=null">{{r.instance_id}}</span><span v-else>-</span></td>
           <td><span class="tag" :class="r.is_stream?'stream':'block'">{{r.is_stream?'流':'阻'}}</span></td>
           <td><span class="status" :class="statusClass(r.status_code)">{{r.status_code || 'ERR'}}</span></td>
           <td class="muted">{{fmtNum(r.latency_ms)}} ms</td>
@@ -125,12 +205,14 @@
           <td class="muted">{{fmtNum(r.prompt_tokens)}}</td>
           <td class="muted">{{fmtNum(r.completion_tokens)}}</td>
           <td class="muted">{{fmtNum(r.cached_tokens)}}</td>
+          <td class="muted">{{fmtNum(r.prefill_tokens)}}</td>
           <td class="muted">{{fmtNum(r.reasoning_tokens)}}</td>
           <td class="muted">{{fmtNum(r.total_tokens)}}</td>
         </tr>
-        <tr v-if="!logs.items.length"><td colspan="14" class="muted" style="text-align:center;padding:30px;">暂无记录</td></tr>
+        <tr v-if="!logs.items.length"><td colspan="18" class="muted" style="text-align:center;padding:30px;">暂无记录</td></tr>
       </tbody>
     </table>
+    </div>
 
     <div class="pager">
       <span class="muted">共 {{fmtNum(logs.total)}} 条，第 {{filters.page}} / {{totalPages}} 页</span>
@@ -166,12 +248,18 @@
           <div><span class="k">模型 </span><span class="v">{{detail.model || '-'}}</span></div>
           <div><span class="k">session </span><span class="v">{{detail.session_id || '-'}}</span></div>
           <div><span class="k">parent </span><span class="v">{{detail.parent_session_id || '-'}}</span></div>
+          <div><span class="k">会话来源 </span><span class="v">{{detail.session_source || '-'}}</span></div>
+          <div><span class="k">agent-hint </span><span class="v">{{hintLabel(detail.agent_hint_enabled)}}</span></div>
+          <div><span class="k">实验组 </span><span class="v">{{detail.experiment_group || '-'}}</span></div>
+          <div><span class="k">实例 </span><span class="v">{{detail.instance_id!=null ? detail.instance_id : '-'}}</span></div>
           <div><span class="k">状态 </span><span class="v status" :class="statusClass(detail.status_code)">{{detail.status_code}}</span></div>
           <div><span class="k">耗时 </span><span class="v">{{fmtNum(detail.latency_ms)}} ms</span></div>
           <div><span class="k">首Token </span><span class="v">{{detail.ttft_ms!=null ? fmtNum(detail.ttft_ms)+' ms' : '-'}}</span></div>
           <div><span class="k">Tokens </span><span class="v">{{detail.prompt_tokens||0}} + {{detail.completion_tokens||0}} = {{detail.total_tokens||0}}</span></div>
           <div><span class="k">缓存命中 </span><span class="v">{{fmtNum(detail.cached_tokens)}}</span></div>
+          <div><span class="k">Prefill(计算) </span><span class="v">{{fmtNum(detail.prefill_tokens)}}</span></div>
           <div><span class="k">推理Tokens </span><span class="v">{{fmtNum(detail.reasoning_tokens)}}</span></div>
+          <div><span class="k">上游请求ID </span><span class="v">{{detail.upstream_request_id || '-'}}</span></div>
           <div><span class="k">上游 </span><span class="v">{{detail.upstream_url}}</span></div>
         </div>
         <div v-if="detail.error"><h4>错误</h4><pre style="color:var(--red)">{{detail.error}}</pre></div>
@@ -220,9 +308,13 @@
 const { createApp, reactive, ref, computed, onMounted, onUnmounted, watch } = Vue;
 createApp({
   setup() {
-    const stats = reactive({ total:0, total_tokens:0, avg_latency_ms:0, error_rate:0, by_route:[], by_model:[], hours:24 });
+    const stats = reactive({ total:0, total_tokens:0, prompt_tokens:0, cached_tokens:0, cache_hit_ratio:0,
+                             hint_on:0, hint_off:0, avg_latency_ms:0, error_rate:0, by_route:[], by_model:[], hours:24 });
     const logs = reactive({ items:[], total:0 });
-    const filters = reactive({ keyword:'', source_ip:'', model:'', status:'', is_stream:'', route_name:'', page:1, page_size:20 });
+    const filters = reactive({ keyword:'', source_ip:'', model:'', status:'', is_stream:'', route_name:'',
+                               agent_hint_enabled:'', experiment_group:'', instance_id:'', session_id:'',
+                               page:1, page_size:20 });
+    const cmp = reactive({ group_by:'experiment_group', hours:24, groups:[], loading:false, baseline:'' });
     const detail = ref(null);
     const loading = ref(false);
     const autoRefresh = ref(true);
@@ -251,6 +343,33 @@ createApp({
     async function loadStats() {
       const r = await fetch('/api/stats?hours=24');
       Object.assign(stats, await r.json());
+    }
+    async function loadCompare() {
+      cmp.loading = true;
+      try {
+        const p = new URLSearchParams({group_by: cmp.group_by, hours: String(cmp.hours || 24)});
+        const r = await fetch('/api/compare?' + p.toString());
+        const d = await r.json();
+        cmp.groups = d.groups || [];
+        if (!cmp.baseline && cmp.groups.length) cmp.baseline = cmp.groups[0].group;
+      } finally { cmp.loading = false; }
+    }
+    function delta(g, section, key) {
+      if (!cmp.baseline || g.group === cmp.baseline) return null;
+      const base = cmp.groups.find(x => x.group === cmp.baseline);
+      if (!base || !base[section] || !g[section]) return null;
+      const b = base[section][key], v = g[section][key];
+      if (!b) return null;
+      return ((v - b) / b * 100).toFixed(1);
+    }
+    function deltaClass(g, section, key) {
+      const d = delta(g, section, key);
+      if (d == null) return '';
+      return Number(d) <= 0 ? 'pos' : 'neg';
+    }
+    function fmtInstances(m) {
+      if (!m || !Object.keys(m).length) return '-';
+      return Object.entries(m).map(([k,v]) => k+':'+v).join('  ');
     }
     async function refreshAll() {
       await Promise.all([loadLogs(), loadStats()]);
@@ -283,7 +402,7 @@ createApp({
       }
     }
     function search() { filters.page = 1; loadLogs(); }
-    function resetFilters() { Object.assign(filters, {keyword:'',source_ip:'',model:'',status:'',is_stream:'',route_name:'',page:1}); loadLogs(); }
+    function resetFilters() { Object.assign(filters, {keyword:'',source_ip:'',model:'',status:'',is_stream:'',route_name:'',agent_hint_enabled:'',experiment_group:'',instance_id:'',session_id:'',page:1}); loadLogs(); }
     async function openDetail(id) {
       const r = await fetch('/api/logs/' + id);
       detail.value = await r.json();
@@ -294,6 +413,8 @@ createApp({
     function pretty(s) { if(!s) return '(空)'; try { return JSON.stringify(JSON.parse(s), null, 2); } catch(e) { return s; } }
     function short(s, n=16) { return s ? (s.length>n ? s.slice(0,n)+'…' : s) : '-'; }
     function shortSid(s) { if (!s) return '-'; return s.length < 9 ? s : s.slice(0,4) + '~' + s.slice(-4); }
+    function hintLabel(v) { if (v == null) return '-'; return (v===1||v===true||v==='1') ? '开' : '关'; }
+    function hintClass(v) { if (v == null) return 'hint-off'; return (v===1||v===true||v==='1') ? 'hint-on' : 'hint-off'; }
     async function copyText(text, ev) {
       const btn = ev && ev.target ? ev.target.closest('button') : null;
       const done = () => { if (btn) { const o = btn.textContent; btn.textContent = '已复制'; setTimeout(() => btn.textContent = o, 1200); } };
@@ -333,9 +454,10 @@ createApp({
       else { clearInterval(refreshTimer); refreshTimer = null; }
     });
 
-    return { stats, logs, filters, detail, loading, autoRefresh, downloadLimit, configEditor, totalPages, errCount,
-             loadLogs, loadStats, refreshAll, downloadExcel, clearAll, openConfigEditor, saveConfig,
-             search, resetFilters, openDetail, fmtTime, fmtNum, statusClass, pretty, copyText, short, shortSid };
+    return { stats, logs, filters, detail, loading, autoRefresh, downloadLimit, configEditor, cmp, totalPages, errCount,
+             loadLogs, loadStats, loadCompare, refreshAll, downloadExcel, clearAll, openConfigEditor, saveConfig,
+             search, resetFilters, openDetail, fmtTime, fmtNum, statusClass, pretty, copyText, short, shortSid,
+             hintLabel, hintClass, delta, deltaClass, fmtInstances };
   }
 }).mount('#app');
 </script>

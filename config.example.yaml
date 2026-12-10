@@ -28,6 +28,26 @@ retention:
   enabled: false
   days: 30
 
+# 会话标识提取：agent_hint 缺失时依次回退（headers -> body_keys -> prompt 正则）
+# 用于 agent-hint 关闭时仍能跟踪同一会话
+session_extract:
+  enabled: true
+  headers: ["x-session-id", "x-conversation-id", "x-request-id"]
+  body_keys: ["session_id", "conversation_id", "user"]
+  prompt_regex: '\[session\s+([^\]]+)\]'
+  group_header: "x-experiment-group"
+  group_regex: '^(SESS-[A-Za-z]+)'       # 从 session_id 前缀提取实验组
+
+# 推理实例解析：header / json_path / log_tail（从调度日志按 req_id 关联）
+instance_resolve:
+  enabled: false
+  mode: none                              # none | header | json_path | log_tail
+  header: "x-instance-id"
+  json_path: "instance_id"
+  log_command: ""                         # 如: docker logs -f --tail 0 <ctrl-container>
+  log_regex: 'req_id=(?P<req_id>\S+).*?instance=(?P<instance>\d+)'
+  ttl_seconds: 900
+
 # 路由规则：按顺序匹配，首条命中生效；未命中任何 source_ips 走 default
 # base_url 约定：网关在其后拼接 /chat/completions
 #   - OpenAI:   "https://api.openai.com/v1"

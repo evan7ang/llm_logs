@@ -88,6 +88,8 @@ def _parse_usage(u: dict | None) -> dict:
         cached = pd.get("cached_tokens") or 0
     elif "prompt_cache_hit_tokens" in u:
         cached = u.get("prompt_cache_hit_tokens") or 0
+    elif "num_cached_tokens" in u:
+        cached = u.get("num_cached_tokens") or 0
     else:
         cached = 0
     cd = u.get("completion_tokens_details") or {}
@@ -120,6 +122,9 @@ async def forward_blocking(
             try:
                 j = resp.json()
                 result.model = j.get("model")
+                result.response_id = j.get("id")
+                result.created = j.get("created")
+                result.raw_usage = j.get("usage")
                 u = _parse_usage(j.get("usage"))
                 result.prompt_tokens = u.get("prompt_tokens")
                 result.completion_tokens = u.get("completion_tokens")

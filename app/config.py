@@ -125,6 +125,34 @@ class RetentionCfg:
 
 
 @dataclass
+class SessionExtractCfg:
+    """会话标识提取规则：agent_hint 缺失时从请求头/body/prompt 回退提取。
+
+    优先级：agent_hint > headers > body_keys > prompt_regex。
+    """
+    enabled: bool = True
+    headers: list[str] = field(default_factory=lambda: [
+        "x-session-id", "x-conversation-id", "x-request-id"])
+    body_keys: list[str] = field(default_factory=lambda: [
+        "session_id", "conversation_id", "user"])
+    prompt_regex: str = r"\[session\s+([^\]]+)\]"
+    group_header: str = "x-experiment-group"
+    group_regex: str = r"^(SESS-[A-Za-z]+)"
+
+
+@dataclass
+class InstanceResolveCfg:
+    """推理实例解析：header/json_path 从响应取，log_tail 从调度日志关联 req_id。"""
+    enabled: bool = False
+    mode: str = "none"  # none | header | json_path | log_tail
+    header: str = "x-instance-id"
+    json_path: str = "instance_id"
+    log_command: str = ""
+    log_regex: str = r"req_id=(?P<req_id>\S+).*?instance=(?P<instance>\d+)"
+    ttl_seconds: int = 900
+
+
+@dataclass
 class Config:
     server: ServerCfg = field(default_factory=ServerCfg)
     trust_forwarded_for: bool = False
@@ -132,6 +160,8 @@ class Config:
     logging: LoggingCfg = field(default_factory=LoggingCfg)
     rate_limit: RateLimitCfg = field(default_factory=RateLimitCfg)
     retention: RetentionCfg = field(default_factory=RetentionCfg)
+    session_extract: SessionExtractCfg = field(default_factory=SessionExtractCfg)
+    instance_resolve: InstanceResolveCfg = field(default_factory=InstanceResolveCfg)
     routes: list[Route] = field(default_factory=list)
     # 加载来源信息
     config_path: str = str(CONFIG_PATH)
@@ -204,6 +234,32 @@ def _parse_config(raw: dict) -> Config:
     cfg.retention = RetentionCfg(
         enabled=bool(retraw.get("enabled", False)),
         days=int(retraw.get("days", 30)),
+    )
+    sxraw = raw.get("session_extract") or {}
+    cfg.session_extract = SessionExtractCfg(
+        enabled=bool(sxraw.get("enabled", True)),
+        headers=[str(x).lower() for x in (sxraw.get("headers") or
+                                          ["x-session-id", "x-conversation-id", "x-request-id"])],
+        body_keys=[str(x) for x in (sxraw.get("body_keys") or
+                                    ["session_id", "conversation_id", "user"])],
+        prompt_regex=str(sxraw.get("prompt_regex") or r"\[session\s+([^\]]+)\]"),
+        group_header=str(sxraw.get("group_header") or "x-experiment-group").lower(),
+        group_regex=str(sxraw.get("group_regex") or r"^(SESS-[A-Za-z]+)"),
+    )
+    iraww = raw.get("instance_resolve") or {}
+    mode = str(iraww.get("mode", "none"))
+    if mode not in ("none", "header", "json_path", "log_tail"):
+        logger.warning("instance_resolve.mode 非法(%s)，回退 none", mode)
+        mode = "none"
+    cfg.instance_resolve = InstanceResolveCfg(
+        enabled=bool(iraww.get("enabled", mode != "none")),
+        mode=mode,
+        header=str(iraww.get("header") or "x-instance-id").lower(),
+        json_path=str(iraww.get("json_path") or "instance_id"),
+        log_command=str(iraww.get("log_command") or ""),
+        log_regex=str(iraww.get("log_regex") or
+                      r"req_id=(?P<req_id>\S+).*?instance=(?P<instance>\d+)"),
+        ttl_seconds=int(iraww.get("ttl_seconds", 900)),
     )
     routes_raw = raw.get("routes") or []
     if not routes_raw:
@@ -332,6 +388,23 @@ class ConfigManager:
             "rate_limit": {"enabled": cfg.rate_limit.enabled,
                            "requests_per_minute": cfg.rate_limit.requests_per_minute},
             "retention": {"enabled": cfg.retention.enabled, "days": cfg.retention.days},
+            "session_extract": {
+                "enabled": cfg.session_extract.enabled,
+                "headers": cfg.session_extract.headers,
+                "body_keys": cfg.session_extract.body_keys,
+                "prompt_regex": cfg.session_extract.prompt_regex,
+                "group_header": cfg.session_extract.group_header,
+                "group_regex": cfg.session_extract.group_regex,
+            },
+            "instance_resolve": {
+                "enabled": cfg.instance_resolve.enabled,
+                "mode": cfg.instance_resolve.mode,
+                "header": cfg.instance_resolve.header,
+                "json_path": cfg.instance_resolve.json_path,
+                "log_command": cfg.instance_resolve.log_command,
+                "log_regex": cfg.instance_resolve.log_regex,
+                "ttl_seconds": cfg.instance_resolve.ttl_seconds,
+            },
             "routes": [
                 {"name": r.name, "source_ips": r.source_ips,
                  "upstream": {"base_url": r.upstream.base_url}}

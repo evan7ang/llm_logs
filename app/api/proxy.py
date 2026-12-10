@@ -15,7 +15,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import get_config_manager
+from app.core import request_meta
 from app.core.forwarder import forward_blocking, forward_stream
+from app.core.instance_resolver import instance_resolver, resolve_from_response
 from app.core.pipeline import RequestContext, get_pipeline
 from app.core.router import resolve_route
 from app.db import insert_log
@@ -42,6 +44,67 @@ def _truncate(text: str, max_kb: int) -> str:
     if len(text.encode("utf-8")) > limit:
         return text[:limit] + "...[truncated]"
     return text
+
+
+def _response_json(result) -> Any:
+    body = getattr(result, "response_body", "") if result is not None else ""
+    if not body:
+        return None
+    try:
+        return json.loads(body)
+    except Exception:
+        return None
+
+
+def _enrich_meta(data: dict, ctx, cfg, incoming_headers, result,
+                 resp_headers, response_json) -> None:
+    """在响应结束后的日志阶段补齐会话/分组/开关/实例/预填充分字段。"""
+    body = ctx.request_body or {}
+    hint_on = ctx.meta.get(
+        "agent_hint_enabled", request_meta.is_agent_hint_enabled(body, incoming_headers))
+    data["agent_hint_enabled"] = bool(hint_on)
+
+    sid = ctx.session_id
+    pid = ctx.parent_session_id
+    src = ctx.meta.get("session_source", "")
+    if not sid:
+        sid, pid2, src = request_meta.extract_session(body, incoming_headers, cfg)
+        pid = pid or pid2
+    data["session_id"] = sid
+    data["parent_session_id"] = pid
+    data["session_source"] = src
+    data["experiment_group"] = request_meta.extract_group(
+        body, incoming_headers, sid, bool(hint_on), cfg)
+
+    if result is not None:
+        data["prompt_tokens"] = result.prompt_tokens
+        data["completion_tokens"] = result.completion_tokens
+        data["total_tokens"] = result.total_tokens
+        data["cached_tokens"] = result.cached_tokens
+        data["reasoning_tokens"] = result.reasoning_tokens
+        data["prefill_tokens"] = request_meta.compute_prefill(
+            result.prompt_tokens, result.cached_tokens)
+        data["upstream_request_id"] = result.response_id
+    else:
+        data["prefill_tokens"] = request_meta.compute_prefill(
+            data.get("prompt_tokens"), data.get("cached_tokens"))
+
+    inst = resolve_from_response(cfg.instance_resolve, resp_headers, response_json)
+    req_id = request_meta.normalize_req_id(data.get("upstream_request_id"))
+    if inst is None and cfg.instance_resolve.enabled and cfg.instance_resolve.mode == "log_tail":
+        inst = instance_resolver.resolve(req_id, cfg.instance_resolve)
+    data["instance_id"] = inst
+
+
+def _persist_log(data: dict, ctx, cfg, incoming_headers, result,
+                 resp_headers=None, response_json=None) -> int:
+    """补齐元信息后落库；log_tail 模式未命中实例时入队后台回填。"""
+    _enrich_meta(data, ctx, cfg, incoming_headers, result, resp_headers, response_json)
+    log_id = insert_log(data)
+    req_id = request_meta.normalize_req_id(data.get("upstream_request_id"))
+    if data.get("instance_id") is None and req_id:
+        instance_resolver.enqueue(log_id, req_id, cfg.instance_resolve)
+    return log_id
 
 
 async def _handle(request: Request, path: str) -> Any:
@@ -73,12 +136,14 @@ async def _handle(request: Request, path: str) -> Any:
         session_id=session_id,
         parent_session_id=parent_session_id,
     )
+    ctx.meta["agent_hint_enabled"] = bool(ah) or bool(request.headers.get("x-agent-hint"))
+    ctx.meta["session_source"] = "agent_hint" if session_id else ""
     pipeline = get_pipeline()
     await pipeline.on_request(ctx, cfg)
     if ctx.aborted:
         # 限流等中止也记录一条日志
         latency = int((time.time() - start) * 1000)
-        insert_log(
+        _persist_log(
             {
                 "ts": datetime.utcnow().isoformat(),
                 "source_ip": source_ip,
@@ -98,7 +163,8 @@ async def _handle(request: Request, path: str) -> Any:
                 "response_body": ctx.abort_message,
                 "error": ctx.abort_message,
                 "user_agent": user_agent,
-            }
+            },
+            ctx, cfg, dict(request.headers), None,
         )
         return JSONResponse({"error": ctx.abort_message}, status_code=ctx.abort_status)
 
@@ -134,7 +200,7 @@ async def _do_blocking(
     except Exception as e:
         latency = int((time.time() - start) * 1000)
         await pipeline.on_error(ctx, cfg, e)
-        insert_log(
+        _persist_log(
             {
                 "ts": datetime.utcnow().isoformat(),
                 "source_ip": source_ip,
@@ -153,7 +219,8 @@ async def _do_blocking(
                 ),
                 "error": str(e),
                 "user_agent": user_agent,
-            }
+            },
+            ctx, cfg, incoming_headers, None,
         )
         return JSONResponse(
             {"error": "upstream error", "detail": str(e)}, status_code=502
@@ -161,7 +228,7 @@ async def _do_blocking(
 
     await pipeline.on_response(ctx, cfg)
     latency = int((time.time() - start) * 1000)
-    insert_log(
+    _persist_log(
         {
             "ts": datetime.utcnow().isoformat(),
             "source_ip": source_ip,
@@ -175,11 +242,6 @@ async def _do_blocking(
             "status_code": result.status_code,
             "latency_ms": latency,
             "is_stream": False,
-            "prompt_tokens": result.prompt_tokens,
-            "completion_tokens": result.completion_tokens,
-            "total_tokens": result.total_tokens,
-            "cached_tokens": result.cached_tokens,
-            "reasoning_tokens": result.reasoning_tokens,
             "request_body": _truncate(
                 json.dumps(ctx.request_body, ensure_ascii=False),
                 cfg.logging.max_body_kb,
@@ -189,7 +251,9 @@ async def _do_blocking(
             "error": result.error
             or (None if result.status_code < 400 else result.response_body[:500]),
             "user_agent": user_agent,
-        }
+        },
+        ctx, cfg, incoming_headers, result,
+        dict(resp.headers), _response_json(result),
     )
 
     # 原样透传响应
@@ -223,7 +287,7 @@ async def _do_stream(
     except Exception as e:
         latency = int((time.time() - start) * 1000)
         await pipeline.on_error(ctx, cfg, e)
-        insert_log(
+        _persist_log(
             {
                 "ts": datetime.utcnow().isoformat(),
                 "source_ip": source_ip,
@@ -242,7 +306,8 @@ async def _do_stream(
                 ),
                 "error": str(e),
                 "user_agent": user_agent,
-            }
+            },
+            ctx, cfg, incoming_headers, None,
         )
         return JSONResponse(
             {"error": "upstream error", "detail": str(e)}, status_code=502
@@ -251,9 +316,10 @@ async def _do_stream(
     if resp.status_code >= 400:
         # 上游错误：读取完整 body 后透传
         err_body = await resp.aread()
+        resp_headers = dict(resp.headers)
         await resp.aclose()
         latency = int((time.time() - start) * 1000)
-        insert_log(
+        _persist_log(
             {
                 "ts": datetime.utcnow().isoformat(),
                 "source_ip": source_ip,
@@ -275,7 +341,8 @@ async def _do_stream(
                 ),
                 "error": err_body.decode("utf-8", "replace")[:500],
                 "user_agent": user_agent,
-            }
+            },
+            ctx, cfg, incoming_headers, None, resp_headers, None,
         )
         return JSONResponse(
             {"error": "upstream error", "detail": err_body.decode("utf-8", "replace")},
@@ -294,7 +361,7 @@ async def _do_stream(
                 pass
             await pipeline.on_response(ctx, cfg)
             latency = int((time.time() - start) * 1000)
-            insert_log(
+            _persist_log(
                 {
                     "ts": datetime.utcnow().isoformat(),
                     "source_ip": source_ip,
@@ -309,11 +376,6 @@ async def _do_stream(
                     "latency_ms": latency,
                     "is_stream": True,
                     "ttft_ms": result.ttft_ms,
-                    "prompt_tokens": result.prompt_tokens,
-                    "completion_tokens": result.completion_tokens,
-                    "total_tokens": result.total_tokens,
-                    "cached_tokens": result.cached_tokens,
-                    "reasoning_tokens": result.reasoning_tokens,
                     "request_body": _truncate(
                         json.dumps(ctx.request_body, ensure_ascii=False),
                         cfg.logging.max_body_kb,
@@ -325,7 +387,9 @@ async def _do_stream(
                     "error": result.error or None,
                     "client_disconnected": result.client_disconnected,
                     "user_agent": user_agent,
-                }
+                },
+                ctx, cfg, incoming_headers, result,
+                dict(resp.headers), _response_json(result),
             )
 
     return StreamingResponse(

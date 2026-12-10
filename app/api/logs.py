@@ -7,7 +7,14 @@ from datetime import datetime
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
 
-from app.db import export_logs, get_log, get_stats, query_logs
+from app.db import (
+    compare_stats,
+    export_logs,
+    get_log,
+    get_stats,
+    query_logs,
+    query_sessions,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -20,6 +27,11 @@ async def list_logs(
     status: str | None = Query(None, pattern="^(success|error|all)$"),
     is_stream: bool | None = None,
     route_name: str | None = None,
+    session_id: str | None = None,
+    session_source: str | None = None,
+    experiment_group: str | None = None,
+    agent_hint_enabled: bool | None = None,
+    instance_id: int | None = None,
     start: str | None = None,
     end: str | None = None,
     page: int = 1,
@@ -27,7 +39,10 @@ async def list_logs(
 ):
     return query_logs(
         keyword=keyword, source_ip=source_ip, model=model, status=status,
-        is_stream=is_stream, route_name=route_name, start=start, end=end,
+        is_stream=is_stream, route_name=route_name,
+        session_id=session_id, session_source=session_source,
+        experiment_group=experiment_group, agent_hint_enabled=agent_hint_enabled,
+        instance_id=instance_id, start=start, end=end,
         page=page, page_size=min(page_size, 200),
     )
 
@@ -41,20 +56,23 @@ async def export_logs_excel(limit: int = Query(100, ge=1, le=10000)):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "请求日志"
-    headers = ["ID", "时间", "来源IP", "路由", "session_id", "parent_session_id",
-               "上游", "方法", "路径", "模型", "状态码", "耗时ms", "首Token ms",
-               "模式", "输入tokens", "输出tokens", "总计tokens", "缓存命中", "推理tokens",
+    headers = ["ID", "时间", "来源IP", "路由", "session_id", "parent_session_id", "session来源",
+               "上游", "方法", "路径", "模型", "agent-hint", "实验组", "实例",
+               "状态码", "耗时ms", "首Token ms",
+               "模式", "输入tokens", "输出tokens", "总计tokens", "缓存命中", "Prefill(计算)", "推理tokens",
                "请求体", "响应", "推理思维链", "错误", "User-Agent"]
     ws.append(headers)
     for r in rows:
         ws.append([
             r.get("id"), r.get("ts"), r.get("source_ip"), r.get("route_name"),
-            r.get("session_id"), r.get("parent_session_id"),
+            r.get("session_id"), r.get("parent_session_id"), r.get("session_source"),
             r.get("upstream_url"), r.get("method"), r.get("path"), r.get("model"),
+            "开" if r.get("agent_hint_enabled") else "关",
+            r.get("experiment_group"), r.get("instance_id"),
             r.get("status_code"), r.get("latency_ms"), r.get("ttft_ms"),
             "流式" if r.get("is_stream") else "阻塞",
             r.get("prompt_tokens"), r.get("completion_tokens"), r.get("total_tokens"),
-            r.get("cached_tokens"), r.get("reasoning_tokens"),
+            r.get("cached_tokens"), r.get("prefill_tokens"), r.get("reasoning_tokens"),
             r.get("request_body"), r.get("response_body"), r.get("reasoning"),
             r.get("error"), r.get("user_agent"),
         ])
@@ -84,3 +102,36 @@ async def log_detail(log_id: int):
 @router.get("/stats")
 async def stats(hours: int = 24):
     return get_stats(hours=hours)
+
+
+@router.get("/compare")
+async def compare(
+    group_by: str = Query("experiment_group",
+                          pattern="^(experiment_group|agent_hint_enabled|instance_id|session_source)$"),
+    hours: int = 24,
+    start: str | None = None,
+    end: str | None = None,
+    source_ip: str | None = None,
+    model: str | None = None,
+):
+    """对照实验聚合：按维度返回每组延迟/首Token 分位数、token、缓存命中、实例分布。"""
+    return compare_stats(
+        group_by=group_by, hours=hours, start=start, end=end,
+        source_ip=source_ip, model=model,
+    )
+
+
+@router.get("/sessions")
+async def sessions(
+    hours: int = 24,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = Query(200, ge=1, le=2000),
+    source_ip: str | None = None,
+    model: str | None = None,
+):
+    """按 session 聚合，便于跟踪同一会话的全部请求。"""
+    return query_sessions(
+        hours=hours, start=start, end=end, limit=limit,
+        source_ip=source_ip, model=model,
+    )
