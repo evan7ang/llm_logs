@@ -138,6 +138,10 @@ class SessionExtractCfg:
     prompt_regex: str = r"\[session\s+([^\]]+)\]"
     group_header: str = "x-experiment-group"
     group_regex: str = r"^(SESS-[A-Za-z]+)"
+    # 从 session_id 解析 run/round/skill（命名组），按顺序首个命中生效
+    parse_patterns: list[str] = field(default_factory=lambda: [
+        r"^LOAD-(?P<run>[A-Za-z0-9]+)-(?P<round>R\d+)-(?P<skill>.+)$",
+    ])
 
 
 @dataclass
@@ -245,6 +249,8 @@ def _parse_config(raw: dict) -> Config:
         prompt_regex=str(sxraw.get("prompt_regex") or r"\[session\s+([^\]]+)\]"),
         group_header=str(sxraw.get("group_header") or "x-experiment-group").lower(),
         group_regex=str(sxraw.get("group_regex") or r"^(SESS-[A-Za-z]+)"),
+        parse_patterns=[str(x) for x in (sxraw.get("parse_patterns") or
+                                         [r"^LOAD-(?P<run>[A-Za-z0-9]+)-(?P<round>R\d+)-(?P<skill>.+)$"])],
     )
     iraww = raw.get("instance_resolve") or {}
     mode = str(iraww.get("mode", "none"))
@@ -395,6 +401,7 @@ class ConfigManager:
                 "prompt_regex": cfg.session_extract.prompt_regex,
                 "group_header": cfg.session_extract.group_header,
                 "group_regex": cfg.session_extract.group_regex,
+                "parse_patterns": cfg.session_extract.parse_patterns,
             },
             "instance_resolve": {
                 "enabled": cfg.instance_resolve.enabled,

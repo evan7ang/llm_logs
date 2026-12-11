@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import re
+from functools import lru_cache
 from typing import Any, Optional
 
 from app.config import Config, SessionExtractCfg
@@ -96,6 +97,7 @@ def _iter_message_text(body: dict):
         yield prompt
 
 
+@lru_cache(maxsize=128)
 def _compile(pattern: str):
     try:
         return re.compile(pattern)
@@ -152,6 +154,38 @@ def extract_group(
             if m:
                 return m.group(1) if m.groups() else m.group(0)
     return "HINT_ON" if hint_enabled else "HINT_OFF"
+
+
+def parse_session_id(session_id: str, cfg: Config) -> dict:
+    """按配置的命名正则从 session_id 解析 run/round/skill 等字段。"""
+    if not session_id or not cfg.session_extract.enabled:
+        return {}
+    for pat in cfg.session_extract.parse_patterns:
+        rx = _compile(pat)
+        if rx is None:
+            continue
+        m = rx.search(session_id)
+        if m:
+            return {k: v for k, v in m.groupdict().items() if v}
+    return {}
+
+
+def classify_request(body: dict, session_id: str = "") -> str:
+    """请求类型：preflight / generation / manage。
+
+    manage = 无 messages/prompt（如 KV 上下文管理、offload/prefetch/evict）。
+    """
+    sid = (session_id or "").lower()
+    if sid.startswith("preflight") or "preflight" in sid or sid.startswith("kvc-verify"):
+        return "preflight"
+    if isinstance(body, dict):
+        msgs = body.get("messages")
+        if isinstance(msgs, list) and len(msgs) > 0:
+            return "generation"
+        prompt = body.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            return "generation"
+    return "manage"
 
 
 def compute_prefill(prompt_tokens: Optional[int], cached_tokens: Optional[int]) -> Optional[int]:

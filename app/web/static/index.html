@@ -60,6 +60,18 @@
   .compare table { border-radius:8px; }
   .compare td.num, .compare th.num { text-align:right; font-variant-numeric:tabular-nums; }
   .delta.pos { color:var(--green); } .delta.neg { color:var(--red); }
+  .sid.full { font-family:ui-monospace,Consolas,monospace; max-width:260px; white-space:normal; word-break:break-all; line-height:1.25; }
+  .session-link { cursor:pointer; text-decoration:underline dotted; }
+  .banner { background:rgba(255,176,46,.12); border:1px solid rgba(255,176,46,.4); color:var(--amber); border-radius:8px; padding:8px 12px; font-size:12px; margin-bottom:10px; }
+  .summary { background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .summary-grid { display:grid; grid-template-columns:repeat(6,1fr); gap:8px; }
+  .summary-item { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:8px 10px; }
+  .summary-item .k { color:var(--muted); font-size:11px; }
+  .summary-item .v { font-size:15px; font-weight:600; margin-top:2px; }
+  .summary-item .d { font-size:11px; margin-top:2px; }
+  .tag.kind-gen { background:rgba(52,199,89,.15); color:var(--green); }
+  .tag.kind-manage { background:rgba(139,147,164,.15); color:var(--muted); }
+  .tag.kind-preflight { background:rgba(255,176,46,.15); color:var(--amber); }
   .spin { animation:spin 1s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }
   .config-editor { width:100%; height:460px; background:#0b0d12; border:1px solid var(--border); border-radius:8px;
     color:#e6e9ef; padding:12px; font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
@@ -97,13 +109,21 @@
         <strong>对照实验对比</strong>
         <label class="muted">分组维度
           <select v-model="cmp.group_by" @change="loadCompare">
-            <option value="experiment_group">实验组</option>
             <option value="agent_hint_enabled">agent-hint 开关</option>
+            <option value="experiment_group">实验组</option>
+            <option value="run_tag">run</option>
+            <option value="round_tag">round</option>
+            <option value="skill_tag">skill</option>
             <option value="instance_id">推理实例</option>
             <option value="session_source">会话来源</option>
+            <option value="request_kind">请求类型</option>
           </select>
         </label>
-        <label class="muted">时间范围(小时) <input type="number" v-model.number="cmp.hours" min="1" max="720" style="width:70px"/></label>
+        <label class="muted">最近(小时) <input type="number" v-model.number="cmp.hours" min="1" max="720" style="width:64px"/></label>
+        <label class="muted">开始 <input type="datetime-local" v-model="cmp.start"/></label>
+        <label class="muted">结束 <input type="datetime-local" v-model="cmp.end"/></label>
+        <label class="muted"><input type="checkbox" v-model="cmp.include_manage"/> 含 manage</label>
+        <label class="muted"><input type="checkbox" v-model="cmp.include_errors"/> 含错误</label>
         <label class="muted">基线组
           <select v-model="cmp.baseline">
             <option value="">无</option>
@@ -112,15 +132,45 @@
         </label>
         <button class="btn btn-primary" @click="loadCompare">查询对比</button>
         <span v-if="cmp.loading" class="muted spin">⟳</span>
-        <span class="muted" style="margin-left:auto;font-size:11px;">P50/P90/P95/P99 为延迟分位；缓存命中=缓存 tokens/输入 tokens</span>
       </div>
+
+      <div v-if="stats.total && stats.cached_tokens===0" class="banner">
+        缓存命中为 0：当前引擎未启用 <code>--enable-prompt-tokens-details</code>，usage 不上报 cached_tokens；Prefill 暂等于输入 tokens。
+      </div>
+      <div v-if="cmp.groups.length && cmp.group_by==='agent_hint_enabled' && cmp.groups.length<2" class="banner">
+        当前时间窗只有一种 agent-hint 状态，无法对比。请确认 ON/OFF 两组都经过网关并落在同一窗口。
+      </div>
+
+      <div class="summary" v-if="baseGroup() && compareGroup()">
+        <div style="display:flex;gap:12px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+          <strong>A/B 摘要</strong>
+          <span class="muted">基线：{{baseGroup().group}}</span>
+          <span class="muted">对比：{{compareGroup().group}}</span>
+          <span class="muted" style="margin-left:auto;font-size:11px;">Δ% = 对比组相对基线</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>指标</th><th class="num">基线</th><th class="num">对比</th><th class="num">Δ%</th></tr></thead>
+            <tbody>
+              <tr v-for="m in summaryMetrics()" :key="m.label">
+                <td>{{m.label}}</td>
+                <td class="num">{{m.fmt(getPath(baseGroup(), m.path))}}</td>
+                <td class="num">{{m.fmt(getPath(compareGroup(), m.path))}}</td>
+                <td class="num delta" :class="deltaClassPath(compareGroup(), m.path, m.dir)">{{fmtDelta(compareGroup(), m.path)}}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="table-wrap" v-if="cmp.groups.length">
         <table>
           <thead><tr>
             <th>组</th><th class="num">请求</th><th class="num">会话</th><th class="num">错误%</th>
             <th class="num">耗时avg</th><th class="num">P50</th><th class="num">P90</th><th class="num">P95</th><th class="num">P99</th>
-            <th class="num">首Token avg</th><th class="num">首Token P95</th><th class="num">首Token P99</th>
-            <th class="num">输入</th><th class="num">输出</th><th class="num">缓存命中</th><th class="num">命中率</th><th class="num">Prefill</th>
+            <th class="num">首Token avg</th><th class="num">首Token P50</th><th class="num">首Token P95</th><th class="num">首Token P99</th>
+            <th class="num">req/s</th><th class="num">tok/s</th>
+            <th class="num">输入</th><th class="num">输出</th><th class="num">缓存命中</th><th class="num">命中率</th><th class="num">Prefill</th><th class="num">Prefill%</th>
             <th>实例分布</th>
           </tr></thead>
           <tbody>
@@ -129,19 +179,23 @@
               <td class="num">{{fmtNum(g.requests)}}</td>
               <td class="num">{{fmtNum(g.sessions)}}</td>
               <td class="num">{{g.error_rate}}%</td>
-              <td class="num">{{fmtNum(Math.round(g.latency_ms.avg))}} ms <span v-if="delta(g,'latency_ms','avg')!=null" class="delta" :class="deltaClass(g,'latency_ms','avg')">({{delta(g,'latency_ms','avg')}}%)</span></td>
+              <td class="num">{{fmtNum(Math.round(g.latency_ms.avg))}} ms</td>
               <td class="num">{{fmtNum(Math.round(g.latency_ms.p50))}}</td>
               <td class="num">{{fmtNum(Math.round(g.latency_ms.p90))}}</td>
               <td class="num">{{fmtNum(Math.round(g.latency_ms.p95))}}</td>
               <td class="num">{{fmtNum(Math.round(g.latency_ms.p99))}}</td>
               <td class="num">{{fmtNum(Math.round(g.ttft_ms.avg))}} ms</td>
+              <td class="num">{{fmtNum(Math.round(g.ttft_ms.p50))}}</td>
               <td class="num">{{fmtNum(Math.round(g.ttft_ms.p95))}}</td>
               <td class="num">{{fmtNum(Math.round(g.ttft_ms.p99))}}</td>
+              <td class="num">{{g.rps}}</td>
+              <td class="num">{{fmtNum(g.tokens_per_s)}}</td>
               <td class="num">{{fmtNum(g.prompt_tokens)}}</td>
               <td class="num">{{fmtNum(g.completion_tokens)}}</td>
               <td class="num">{{fmtNum(g.cached_tokens)}}</td>
               <td class="num">{{g.cache_hit_ratio}}%</td>
               <td class="num">{{fmtNum(g.prefill_tokens)}}</td>
+              <td class="num">{{g.prefill_ratio}}%</td>
               <td class="muted">{{fmtInstances(g.instances)}}</td>
             </tr>
           </tbody>
@@ -165,8 +219,13 @@
         <select v-model="filters.agent_hint_enabled"><option value="">全部</option><option value="true">开</option><option value="false">关</option></select>
       </label>
       <label>实验组 <input v-model="filters.experiment_group" placeholder="如 SESS-COFF" style="width:110px"/></label>
+      <label>run <input v-model="filters.run_tag" placeholder="FA2XR1" style="width:90px"/></label>
+      <label>skill <input v-model="filters.skill_tag" placeholder="skill" style="width:150px"/></label>
+      <label>类型
+        <select v-model="filters.request_kind"><option value="">全部</option><option value="generation">generation</option><option value="manage">manage</option><option value="preflight">preflight</option></select>
+      </label>
       <label>实例 <input v-model="filters.instance_id" placeholder="如 1" style="width:60px"/></label>
-      <label>session <input v-model="filters.session_id" placeholder="会话ID" style="width:130px"/></label>
+      <label>session <input v-model="filters.session_id" placeholder="会话ID" style="width:160px"/></label>
       <button class="btn btn-primary" @click="search">查询</button>
       <button class="btn" @click="resetFilters">重置</button>
       <div style="margin-left:auto;display:flex;gap:6px;align-items:center;">
@@ -183,8 +242,8 @@
     <table>
       <thead>
         <tr>
-          <th>ID</th><th>时间</th><th>模型</th><th>session_id</th><th>parent_session_id</th><th>agent-hint</th>
-          <th>实验组</th><th>实例</th>
+          <th>ID</th><th>时间</th><th>模型</th><th>session</th><th>agent-hint</th>
+          <th>实验组</th><th>skill</th><th>类型</th><th>实例</th>
           <th>模式</th><th>状态</th><th>耗时</th><th>首Token</th><th>输入</th><th>输出</th><th>缓存命中</th><th>Prefill</th><th>推理</th><th>总计</th>
         </tr>
       </thead>
@@ -193,10 +252,11 @@
           <td>{{r.id}}</td>
           <td class="muted">{{fmtTime(r.ts)}}</td>
           <td>{{r.model || '-'}}</td>
-          <td class="muted sid" :title="r.session_id">{{shortSid(r.session_id)}}</td>
-          <td class="muted sid" :title="r.parent_session_id">{{shortSid(r.parent_session_id)}}</td>
+          <td class="muted"><span class="sid full session-link" :title="'点击查看该会话：' + (r.session_id || r.parent_session_id || '-')" @click.stop="openSession(r.session_id || r.parent_session_id)">{{r.session_id || r.parent_session_id || '-'}}</span></td>
           <td><span class="tag" :class="hintClass(r.agent_hint_enabled)">{{hintLabel(r.agent_hint_enabled)}}</span></td>
           <td class="muted"><span class="tag grp" v-if="r.experiment_group">{{r.experiment_group}}</span><span v-else>-</span></td>
+          <td class="muted">{{r.skill_tag || '-'}}</td>
+          <td><span class="tag" :class="kindClass(r.request_kind)">{{r.request_kind || '-'}}</span></td>
           <td class="muted"><span class="tag inst" v-if="r.instance_id!=null">{{r.instance_id}}</span><span v-else>-</span></td>
           <td><span class="tag" :class="r.is_stream?'stream':'block'">{{r.is_stream?'流':'阻'}}</span></td>
           <td><span class="status" :class="statusClass(r.status_code)">{{r.status_code || 'ERR'}}</span></td>
@@ -209,7 +269,7 @@
           <td class="muted">{{fmtNum(r.reasoning_tokens)}}</td>
           <td class="muted">{{fmtNum(r.total_tokens)}}</td>
         </tr>
-        <tr v-if="!logs.items.length"><td colspan="18" class="muted" style="text-align:center;padding:30px;">暂无记录</td></tr>
+        <tr v-if="!logs.items.length"><td colspan="19" class="muted" style="text-align:center;padding:30px;">暂无记录</td></tr>
       </tbody>
     </table>
     </div>
@@ -246,11 +306,12 @@
         </div>
         <div class="meta-row">
           <div><span class="k">模型 </span><span class="v">{{detail.model || '-'}}</span></div>
-          <div><span class="k">session </span><span class="v">{{detail.session_id || '-'}}</span></div>
-          <div><span class="k">parent </span><span class="v">{{detail.parent_session_id || '-'}}</span></div>
+          <div><span class="k">session </span><span class="v">{{detail.session_id || detail.parent_session_id || '-'}}</span></div>
           <div><span class="k">会话来源 </span><span class="v">{{detail.session_source || '-'}}</span></div>
           <div><span class="k">agent-hint </span><span class="v">{{hintLabel(detail.agent_hint_enabled)}}</span></div>
           <div><span class="k">实验组 </span><span class="v">{{detail.experiment_group || '-'}}</span></div>
+          <div><span class="k">run / round / skill </span><span class="v">{{detail.run_tag || '-'}} / {{detail.round_tag || '-'}} / {{detail.skill_tag || '-'}}</span></div>
+          <div><span class="k">类型 </span><span class="v">{{detail.request_kind || '-'}}</span></div>
           <div><span class="k">实例 </span><span class="v">{{detail.instance_id!=null ? detail.instance_id : '-'}}</span></div>
           <div><span class="k">状态 </span><span class="v status" :class="statusClass(detail.status_code)">{{detail.status_code}}</span></div>
           <div><span class="k">耗时 </span><span class="v">{{fmtNum(detail.latency_ms)}} ms</span></div>
@@ -276,6 +337,48 @@
         <div v-if="detail.reasoning" style="margin-top:12px;">
           <h4 class="with-copy">推理思维链 (reasoning_content) <button class="btn mini" @click="copyText(detail.reasoning, $event)">复制</button></h4>
           <pre>{{detail.reasoning}}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-mask" v-if="sessionPanel.open" @click.self="sessionPanel.open=false">
+    <div class="modal" style="max-width:1100px;">
+      <div class="modal-head">
+        <div>会话 <span class="muted" style="font-family:ui-monospace,Consolas,monospace">{{sessionPanel.id}}</span></div>
+        <button class="btn" @click="sessionPanel.open=false">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="meta-row">
+          <div>请求 <b>{{sessionPanel.items.length}}</b></div>
+          <div>总 Tokens <b>{{fmtNum(sessionPanel.summary.total_tokens)}}</b></div>
+          <div>平均 TTFT <b>{{fmtNum(Math.round(sessionPanel.summary.avg_ttft||0))}} ms</b></div>
+          <div>平均耗时 <b>{{fmtNum(Math.round(sessionPanel.summary.avg_latency||0))}} ms</b></div>
+          <div>实例 <b>{{sessionPanel.summary.instances || '-'}}</b></div>
+          <div>agent-hint <b>{{hintLabel(sessionPanel.summary.hint_on)}}</b></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>ID</th><th>时间</th><th>skill</th><th>类型</th>
+              <th class="num">首Token</th><th class="num">耗时</th><th class="num">输入</th><th class="num">输出</th>
+              <th>实例</th><th>状态</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="r in sessionPanel.items" :key="r.id" @click="fromSessionDetail(r.id)">
+                <td>{{r.id}}</td>
+                <td class="muted">{{fmtTime(r.ts)}}</td>
+                <td>{{r.skill_tag || '-'}}</td>
+                <td>{{r.request_kind || '-'}}</td>
+                <td class="num">{{r.ttft_ms!=null ? fmtNum(r.ttft_ms)+' ms' : '-'}}</td>
+                <td class="num">{{fmtNum(r.latency_ms)}} ms</td>
+                <td class="num">{{fmtNum(r.prompt_tokens)}}</td>
+                <td class="num">{{fmtNum(r.completion_tokens)}}</td>
+                <td>{{r.instance_id!=null ? r.instance_id : '-'}}</td>
+                <td><span class="status" :class="statusClass(r.status_code)">{{r.status_code || 'ERR'}}</span></td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -312,9 +415,13 @@ createApp({
                              hint_on:0, hint_off:0, avg_latency_ms:0, error_rate:0, by_route:[], by_model:[], hours:24 });
     const logs = reactive({ items:[], total:0 });
     const filters = reactive({ keyword:'', source_ip:'', model:'', status:'', is_stream:'', route_name:'',
-                               agent_hint_enabled:'', experiment_group:'', instance_id:'', session_id:'',
+                               agent_hint_enabled:'', experiment_group:'', run_tag:'', round_tag:'',
+                               skill_tag:'', request_kind:'', instance_id:'', session_id:'',
                                page:1, page_size:20 });
-    const cmp = reactive({ group_by:'experiment_group', hours:24, groups:[], loading:false, baseline:'' });
+    const cmp = reactive({ group_by:'agent_hint_enabled', hours:24, start:'', end:'',
+                           include_manage:false, include_errors:false,
+                           groups:[], loading:false, baseline:'' });
+    const sessionPanel = reactive({ open:false, id:'', items:[], loading:false, summary:{} });
     const detail = ref(null);
     const loading = ref(false);
     const autoRefresh = ref(true);
@@ -344,33 +451,111 @@ createApp({
       const r = await fetch('/api/stats?hours=24');
       Object.assign(stats, await r.json());
     }
+    function toIso(v) {
+      if (!v) return '';
+      const d = new Date(v);
+      return isNaN(d.getTime()) ? '' : d.toISOString();
+    }
     async function loadCompare() {
       cmp.loading = true;
       try {
-        const p = new URLSearchParams({group_by: cmp.group_by, hours: String(cmp.hours || 24)});
+        const p = new URLSearchParams({
+          group_by: cmp.group_by,
+          include_manage: String(!!cmp.include_manage),
+          include_errors: String(!!cmp.include_errors),
+        });
+        const start = toIso(cmp.start), end = toIso(cmp.end);
+        if (start) p.set('start', start); else p.set('hours', String(cmp.hours || 24));
+        if (end) p.set('end', end);
         const r = await fetch('/api/compare?' + p.toString());
         const d = await r.json();
         cmp.groups = d.groups || [];
-        if (!cmp.baseline && cmp.groups.length) cmp.baseline = cmp.groups[0].group;
+        const names = cmp.groups.map(g => g.group);
+        if (!cmp.baseline || !names.includes(cmp.baseline)) {
+          cmp.baseline = names.includes('hint_off') ? 'hint_off' : (cmp.groups[0] ? cmp.groups[0].group : '');
+        }
       } finally { cmp.loading = false; }
     }
-    function delta(g, section, key) {
-      if (!cmp.baseline || g.group === cmp.baseline) return null;
-      const base = cmp.groups.find(x => x.group === cmp.baseline);
-      if (!base || !base[section] || !g[section]) return null;
-      const b = base[section][key], v = g[section][key];
-      if (!b) return null;
-      return ((v - b) / b * 100).toFixed(1);
+    function baseGroup() { return cmp.groups.find(g => g.group === cmp.baseline) || null; }
+    function compareGroup() { const b = baseGroup(); return cmp.groups.find(g => g !== b) || null; }
+    function getPath(obj, path) {
+      if (!obj) return undefined;
+      return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
     }
-    function deltaClass(g, section, key) {
-      const d = delta(g, section, key);
-      if (d == null) return '';
-      return Number(d) <= 0 ? 'pos' : 'neg';
+    function numOrNull(v) { return (v == null || v === '') ? null : Number(v); }
+    function deltaPath(g, path) {
+      const b = baseGroup();
+      if (!g || !b || g === b) return null;
+      const bv = numOrNull(getPath(b, path)), v = numOrNull(getPath(g, path));
+      if (bv == null || v == null || bv === 0) return null;
+      return (v - bv) / bv * 100;
+    }
+    function fmtDelta(g, path) {
+      const d = deltaPath(g, path);
+      return d == null ? '-' : (d > 0 ? '+' : '') + d.toFixed(1) + '%';
+    }
+    function deltaClassPath(g, path, dir) {
+      const d = deltaPath(g, path);
+      if (d == null || !dir) return '';
+      const good = dir === 'down' ? d <= 0 : d >= 0;
+      return good ? 'pos' : 'neg';
+    }
+    function summaryMetrics() {
+      const fN = v => fmtNum(Math.round(v || 0));
+      const f1 = v => (v || 0).toFixed(2);
+      const fPct = v => (v || 0).toFixed(2) + '%';
+      return [
+        {label:'首Token P50 (ms)', path:'ttft_ms.p50', dir:'down', fmt:fN},
+        {label:'首Token P95 (ms)', path:'ttft_ms.p95', dir:'down', fmt:fN},
+        {label:'首Token P99 (ms)', path:'ttft_ms.p99', dir:'down', fmt:fN},
+        {label:'耗时 P50 (ms)', path:'latency_ms.p50', dir:'down', fmt:fN},
+        {label:'耗时 P95 (ms)', path:'latency_ms.p95', dir:'down', fmt:fN},
+        {label:'耗时 P99 (ms)', path:'latency_ms.p99', dir:'down', fmt:fN},
+        {label:'req/s', path:'rps', dir:'up', fmt:f1},
+        {label:'tokens/s', path:'tokens_per_s', dir:'up', fmt:fN},
+        {label:'缓存命中率', path:'cache_hit_ratio', dir:'up', fmt:fPct},
+        {label:'Prefill%', path:'prefill_ratio', dir:'down', fmt:fPct},
+        {label:'错误率', path:'error_rate', dir:'down', fmt:fPct},
+        {label:'会话数', path:'sessions', dir:'up', fmt:fN},
+        {label:'请求数', path:'requests', dir:'', fmt:fN},
+        {label:'输入 tokens', path:'prompt_tokens', dir:'', fmt:fN},
+        {label:'输出 tokens', path:'completion_tokens', dir:'', fmt:fN},
+        {label:'Prefill tokens', path:'prefill_tokens', dir:'down', fmt:fN},
+      ];
     }
     function fmtInstances(m) {
       if (!m || !Object.keys(m).length) return '-';
       return Object.entries(m).map(([k,v]) => k+':'+v).join('  ');
     }
+    function kindClass(k) {
+      if (!k) return 'hint-off';
+      if (k === 'generation') return 'kind-gen';
+      if (k === 'preflight') return 'kind-preflight';
+      return 'kind-manage';
+    }
+    async function openSession(sid) {
+      if (!sid) return;
+      filters.session_id = sid; filters.page = 1; loadLogs();
+      sessionPanel.open = true; sessionPanel.id = sid; sessionPanel.loading = true;
+      sessionPanel.items = []; sessionPanel.summary = {};
+      try {
+        const r = await fetch('/api/logs?session_id=' + encodeURIComponent(sid) + '&page_size=200');
+        const d = await r.json();
+        const items = (d.items || []).slice().sort((a,b) => String(a.ts).localeCompare(String(b.ts)));
+        sessionPanel.items = items;
+        const ttft = items.filter(x => x.ttft_ms != null).map(x => Number(x.ttft_ms));
+        const lat = items.filter(x => x.latency_ms != null).map(x => Number(x.latency_ms));
+        const inst = new Set(items.filter(x => x.instance_id != null).map(x => String(x.instance_id)));
+        sessionPanel.summary = {
+          total_tokens: items.reduce((s,x) => s + (Number(x.total_tokens) || 0), 0),
+          avg_ttft: ttft.length ? ttft.reduce((a,b) => a+b, 0) / ttft.length : 0,
+          avg_latency: lat.length ? lat.reduce((a,b) => a+b, 0) / lat.length : 0,
+          instances: Array.from(inst).sort().join(',') || '-',
+          hint_on: items.some(x => x.agent_hint_enabled === 1 || x.agent_hint_enabled === true),
+        };
+      } finally { sessionPanel.loading = false; }
+    }
+    function fromSessionDetail(id) { sessionPanel.open = false; openDetail(id); }
     async function refreshAll() {
       await Promise.all([loadLogs(), loadStats()]);
     }
@@ -402,7 +587,7 @@ createApp({
       }
     }
     function search() { filters.page = 1; loadLogs(); }
-    function resetFilters() { Object.assign(filters, {keyword:'',source_ip:'',model:'',status:'',is_stream:'',route_name:'',agent_hint_enabled:'',experiment_group:'',instance_id:'',session_id:'',page:1}); loadLogs(); }
+    function resetFilters() { Object.assign(filters, {keyword:'',source_ip:'',model:'',status:'',is_stream:'',route_name:'',agent_hint_enabled:'',experiment_group:'',run_tag:'',round_tag:'',skill_tag:'',request_kind:'',instance_id:'',session_id:'',page:1}); loadLogs(); }
     async function openDetail(id) {
       const r = await fetch('/api/logs/' + id);
       detail.value = await r.json();
@@ -454,10 +639,13 @@ createApp({
       else { clearInterval(refreshTimer); refreshTimer = null; }
     });
 
-    return { stats, logs, filters, detail, loading, autoRefresh, downloadLimit, configEditor, cmp, totalPages, errCount,
+    return { stats, logs, filters, detail, loading, autoRefresh, downloadLimit, configEditor, cmp, sessionPanel,
+             totalPages, errCount,
              loadLogs, loadStats, loadCompare, refreshAll, downloadExcel, clearAll, openConfigEditor, saveConfig,
-             search, resetFilters, openDetail, fmtTime, fmtNum, statusClass, pretty, copyText, short, shortSid,
-             hintLabel, hintClass, delta, deltaClass, fmtInstances };
+             search, resetFilters, openDetail, fmtTime, fmtNum, statusClass, pretty, copyText, short,
+             hintLabel, hintClass, fmtInstances, kindClass,
+             baseGroup, compareGroup, getPath, summaryMetrics, fmtDelta, deltaClassPath,
+             openSession, fromSessionDetail };
   }
 }).mount('#app');
 </script>

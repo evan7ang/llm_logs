@@ -37,6 +37,9 @@ session_extract:
   prompt_regex: '\[session\s+([^\]]+)\]'
   group_header: "x-experiment-group"
   group_regex: '^(SESS-[A-Za-z]+)'       # 从 session_id 前缀提取实验组
+  # 从 session_id 解析 run/round/skill（命名组），首个命中生效
+  parse_patterns:
+    - '^LOAD-(?P<run>[A-Za-z0-9]+)-(?P<round>R\d+)-(?P<skill>.+)$'
 
 # 推理实例解析：header / json_path / log_tail（从调度日志按 req_id 关联）
 instance_resolve:

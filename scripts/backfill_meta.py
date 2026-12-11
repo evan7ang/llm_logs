@@ -30,7 +30,9 @@ def main() -> int:
     conn = _conn()
     try:
         ids = [r[0] for r in conn.execute(
-            "SELECT id FROM request_logs WHERE session_source IS NULL ORDER BY id")]
+            "SELECT id FROM request_logs "
+            "WHERE session_source IS NULL OR run_tag IS NULL OR request_kind IS NULL "
+            "ORDER BY id")]
     finally:
         conn.close()
     print(f"待回填: {len(ids)} 行")
@@ -58,6 +60,8 @@ def main() -> int:
                     if sid2:
                         sid, pid, src = sid2, pid or pid2, src2
                 grp = request_meta.extract_group(body, {}, sid, hint_on, cfg)
+                parsed = request_meta.parse_session_id(sid, cfg)
+                kind = request_meta.classify_request(body, sid)
                 prefill = request_meta.compute_prefill(
                     _num(r["prompt_tokens"]), _num(r["cached_tokens"]))
                 req_id = None
@@ -68,10 +72,12 @@ def main() -> int:
                         req_id = None
                 conn.execute(
                     """UPDATE request_logs SET session_id=?, parent_session_id=?, session_source=?,
-                       experiment_group=?, agent_hint_enabled=?, prefill_tokens=?,
+                       experiment_group=?, run_tag=?, round_tag=?, skill_tag=?, request_kind=?,
+                       agent_hint_enabled=?, prefill_tokens=?,
                        upstream_request_id=COALESCE(upstream_request_id, ?)
                        WHERE id=?""",
-                    (sid, pid, src or "", grp, 1 if hint_on else 0, prefill, req_id, r["id"]))
+                    (sid, pid, src or "", grp, parsed.get("run"), parsed.get("round"),
+                     parsed.get("skill"), kind, 1 if hint_on else 0, prefill, req_id, r["id"]))
                 done += 1
             conn.commit()
         finally:

@@ -75,6 +75,11 @@ def _enrich_meta(data: dict, ctx, cfg, incoming_headers, result,
     data["session_source"] = src
     data["experiment_group"] = request_meta.extract_group(
         body, incoming_headers, sid, bool(hint_on), cfg)
+    parsed = request_meta.parse_session_id(sid, cfg)
+    data["run_tag"] = parsed.get("run")
+    data["round_tag"] = parsed.get("round")
+    data["skill_tag"] = parsed.get("skill")
+    data["request_kind"] = request_meta.classify_request(body, sid)
 
     if result is not None:
         data["prompt_tokens"] = result.prompt_tokens

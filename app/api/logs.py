@@ -30,6 +30,10 @@ async def list_logs(
     session_id: str | None = None,
     session_source: str | None = None,
     experiment_group: str | None = None,
+    run_tag: str | None = None,
+    round_tag: str | None = None,
+    skill_tag: str | None = None,
+    request_kind: str | None = None,
     agent_hint_enabled: bool | None = None,
     instance_id: int | None = None,
     start: str | None = None,
@@ -41,7 +45,9 @@ async def list_logs(
         keyword=keyword, source_ip=source_ip, model=model, status=status,
         is_stream=is_stream, route_name=route_name,
         session_id=session_id, session_source=session_source,
-        experiment_group=experiment_group, agent_hint_enabled=agent_hint_enabled,
+        experiment_group=experiment_group, run_tag=run_tag, round_tag=round_tag,
+        skill_tag=skill_tag, request_kind=request_kind,
+        agent_hint_enabled=agent_hint_enabled,
         instance_id=instance_id, start=start, end=end,
         page=page, page_size=min(page_size, 200),
     )
@@ -56,8 +62,9 @@ async def export_logs_excel(limit: int = Query(100, ge=1, le=10000)):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "请求日志"
-    headers = ["ID", "时间", "来源IP", "路由", "session_id", "parent_session_id", "session来源",
-               "上游", "方法", "路径", "模型", "agent-hint", "实验组", "实例",
+    headers = ["ID", "时间", "来源IP", "路由", "session", "session来源",
+               "上游", "方法", "路径", "模型", "agent-hint", "实验组",
+               "run", "round", "skill", "类型", "实例",
                "状态码", "耗时ms", "首Token ms",
                "模式", "输入tokens", "输出tokens", "总计tokens", "缓存命中", "Prefill(计算)", "推理tokens",
                "请求体", "响应", "推理思维链", "错误", "User-Agent"]
@@ -65,10 +72,11 @@ async def export_logs_excel(limit: int = Query(100, ge=1, le=10000)):
     for r in rows:
         ws.append([
             r.get("id"), r.get("ts"), r.get("source_ip"), r.get("route_name"),
-            r.get("session_id"), r.get("parent_session_id"), r.get("session_source"),
+            r.get("session_id") or r.get("parent_session_id"), r.get("session_source"),
             r.get("upstream_url"), r.get("method"), r.get("path"), r.get("model"),
             "开" if r.get("agent_hint_enabled") else "关",
-            r.get("experiment_group"), r.get("instance_id"),
+            r.get("experiment_group"), r.get("run_tag"), r.get("round_tag"),
+            r.get("skill_tag"), r.get("request_kind"), r.get("instance_id"),
             r.get("status_code"), r.get("latency_ms"), r.get("ttft_ms"),
             "流式" if r.get("is_stream") else "阻塞",
             r.get("prompt_tokens"), r.get("completion_tokens"), r.get("total_tokens"),
@@ -106,18 +114,23 @@ async def stats(hours: int = 24):
 
 @router.get("/compare")
 async def compare(
-    group_by: str = Query("experiment_group",
-                          pattern="^(experiment_group|agent_hint_enabled|instance_id|session_source)$"),
+    group_by: str = Query(
+        "agent_hint_enabled",
+        pattern="^(experiment_group|agent_hint_enabled|instance_id|session_source|"
+                "run_tag|round_tag|skill_tag|request_kind)$"),
     hours: int = 24,
     start: str | None = None,
     end: str | None = None,
     source_ip: str | None = None,
     model: str | None = None,
+    include_manage: bool = False,
+    include_errors: bool = False,
 ):
-    """对照实验聚合：按维度返回每组延迟/首Token 分位数、token、缓存命中、实例分布。"""
+    """对照实验聚合：按维度返回每组延迟/首Token 分位数、吞吐、token、缓存命中、实例分布。"""
     return compare_stats(
         group_by=group_by, hours=hours, start=start, end=end,
         source_ip=source_ip, model=model,
+        include_manage=include_manage, include_errors=include_errors,
     )
 
 

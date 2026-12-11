@@ -11,8 +11,10 @@ log_tail 模式的关联键：上游响应 id（去掉 chatcmpl-/cmpl- 前缀）
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -87,6 +89,10 @@ class InstanceResolver:
         self._reconciler: threading.Thread | None = None
 
     # ---- 配置同步（支持热重载）----
+    def start(self, cfg: InstanceResolveCfg) -> None:
+        """应用启动时调用：立刻开始日志跟随，避免首个请求错过调度日志。"""
+        self._sync(cfg)
+
     def _sync(self, cfg: InstanceResolveCfg) -> None:
         sig = (cfg.enabled, cfg.mode, cfg.log_command, cfg.log_regex, cfg.ttl_seconds)
         with self._lock:
@@ -112,14 +118,26 @@ class InstanceResolver:
                     logger.info("实例解析日志跟随已启动: %s", cfg.log_command)
         self._ensure_reconciler()
 
-    def _stop_tailer_locked(self) -> None:
-        self._stop.set()
-        proc = self._proc
-        if proc is not None:
+    def stop(self) -> None:
+        """停止日志跟随与后台线程（应用关闭时调用）。"""
+        with self._lock:
+            self._stop_tailer_locked()
+            self._sig = None
+
+    def _terminate_proc(self, proc: subprocess.Popen | None) -> None:
+        if proc is None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
             try:
                 proc.terminate()
             except Exception:
                 pass
+
+    def _stop_tailer_locked(self) -> None:
+        self._stop.set()
+        self._terminate_proc(self._proc)
         self._proc = None
         self._tailer = None
 
@@ -129,7 +147,8 @@ class InstanceResolver:
             try:
                 proc = subprocess.Popen(
                     command, shell=True, stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                    start_new_session=True)
                 self._proc = proc
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -144,10 +163,7 @@ class InstanceResolver:
                 logger.warning("实例解析日志跟随异常，2s 后重试: %s", e)
             finally:
                 if self._proc is not None:
-                    try:
-                        self._proc.terminate()
-                    except Exception:
-                        pass
+                    self._terminate_proc(self._proc)
                     self._proc = None
             if not self._stop.is_set():
                 self._stop.wait(2.0)

@@ -46,6 +46,8 @@ curl http://localhost:8000/v1/chat/completions \
 | `logging.mask_keys` | 日志与配置展示中对 api_key 脱敏 | true |
 | `rate_limit.enabled` / `requests_per_minute` | 按 IP 每分钟限流（默认关闭） | false / 60 |
 | `retention.enabled` / `days` | 日志保留清理（默认关闭） | false / 30 |
+| `session_extract` | 会话回退提取（headers/body_keys/prompt_regex）与 session_id 解析（parse_patterns → run/round/skill） | 见模板 |
+| `instance_resolve` | 推理实例解析：`header` / `json_path` / `log_tail`（按 req_id 关联调度日志） | none |
 | `routes` | 路由规则链，按序匹配，首条命中生效 | 见 `config.example.yaml` |
 
 ### 路由规则
@@ -84,18 +86,33 @@ routes:
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/logs` | 分页查询，支持 keyword / source_ip / model / status / is_stream / route_name / 起止时间过滤 |
+| `GET /api/logs` | 分页查询，支持 keyword / source_ip / model / status / is_stream / route_name / session_id / experiment_group / run_tag / round_tag / skill_tag / request_kind / agent_hint_enabled / instance_id / 起止时间 |
 | `GET /api/logs/{id}` | 单条详情（含请求体、响应、推理思维链全文） |
 | `GET /api/logs/export?limit=100` | 导出最新 N 条（≤10000）为 Excel(.xlsx) |
-| `GET /api/stats?hours=24` | 汇总统计：总量、tokens、平均时延、错误率、按模型/路由分布 |
+| `GET /api/stats?hours=24` | 汇总统计：总量、tokens、缓存命中率、hint 开关分布、平均时延、错误率、按模型/路由分布 |
+| `GET /api/compare` | 对照实验聚合：按 `group_by` 返回每组延迟/首Token 分位数、req/s、tokens/s、缓存命中、Prefill、实例分布；默认只统计数据面请求且错误不计入延迟分位 |
+| `GET /api/sessions` | 按 session 聚合：请求数、token、平均延迟/首Token、实例集合、hint 开关 |
 
 ## 前台面板
 
 - 记录查询与多条件过滤、详情查看（请求体 / 响应 / 推理思维链）
-- 首Token时延、缓存命中 / 推理 tokens 统计列；自动刷新（默认开启，5s）
+- 首Token时延、缓存命中 / 推理 tokens、`Prefill(计算)`、`agent-hint 开关`、`实例`、`skill`、`类型` 列
+- session 完整展示；点击 session 打开该会话的逐请求时间线（TTFT/耗时/tokens/实例/状态）
+- 自动刷新（默认开启，5s；对比面板不随自动刷新）
 - Excel 导出、清空全部日志
 - 在线编辑 config.yaml：保存时校验语法，通过即热重载
-- session_id 缩写展示，便于追踪同一 agent 会话链
+
+## 对照实验对比（agent-hint on/off）
+
+1. 让 ON / OFF 两组流量都经过网关；
+2. 打开“对照实验对比”，分组维度选 **agent-hint 开关**；
+3. 时间窗用“最近 N 小时”或自定义开始/结束；
+4. 点“查询对比”；基线组默认取 `hint_off`；
+5. 顶部“A/B 摘要”显示相对基线的 Δ%：TTFT P50/P95/P99、耗时 P50/P95/P99、req/s、tokens/s、缓存命中率、Prefill%、错误率、会话数等。
+
+默认口径：只统计**数据面 generation** 请求（`messages` 非空），排除 manage/offload/evict 与 preflight；**错误率**按数据面全部请求计，**延迟/首Token 分位数只用成功请求**。勾选“含 manage / 含错误”可放开。
+
+> 缓存命中为 0 时通常是引擎未启用 `--enable-prompt-tokens-details`（usage 不上报 `cached_tokens`）；此时 `Prefill` 等于输入 tokens。
 
 ## agent_hint 会话标识（可选）
 
@@ -107,6 +124,10 @@ agent 在请求体中附带 `agent_hint` 字段，网关**只读提取**（不�
 ```
 
 提取结果记入 `session_id` / `parent_session_id` 列，供前台过滤与 Excel 导出追踪会话链路。
+
+agent_hint 关闭时，会按 `session_extract` 配置依次回退提取会话标识：请求头（`x-session-id` / `x-conversation-id` / `x-request-id`）→ body 字段（`session_id` / `conversation_id` / `user`）→ prompt 正则（默认 `\[session X\]`）。实际来源记入 `session_source` 列；前台表格把 `session_id` 与 `parent_session_id` 合并为一列展示。
+
+从 session id 还可按 `parse_patterns` 解析 `run_tag / round_tag / skill_tag`（如 `LOAD-<run>-<round>-<skill>`），用于按 run/round/skill 分组与筛选。
 
 ## 架构与扩展
 
@@ -139,7 +160,7 @@ tests/                   流式聚合单元测试 + 真实链路 e2e 测试
 
 ## 日志字段（request_logs 表）
 
-`id, ts, source_ip, route_name, session_id, parent_session_id, upstream_url, method, path, model, status_code, latency_ms, ttft_ms, is_stream, prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens, request_body, response_body, reasoning, error, client_disconnected, user_agent`
+`id, ts, source_ip, route_name, session_id, parent_session_id, session_source, experiment_group, run_tag, round_tag, skill_tag, request_kind, agent_hint_enabled, upstream_request_id, instance_id, upstream_url, method, path, model, status_code, latency_ms, ttft_ms, is_stream, prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens, prefill_tokens, request_body, response_body, reasoning, error, client_disconnected, user_agent`
 
 - 阻塞请求：`response_body` 为上游原始响应 JSON
 - 流式请求：`response_body` 为聚合重构的完整响应 JSON（与阻塞同构）——`content`、`reasoning_content`、`tool_calls`（分片拼接）、`usage`（上游原样，含缓存命中/推理 tokens 等扩展字段）全部保留；`reasoning` 列另存思维链全文

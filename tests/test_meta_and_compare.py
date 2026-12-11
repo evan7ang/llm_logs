@@ -9,11 +9,13 @@ import pytest
 from app.config import Config
 from app.core.instance_resolver import parse_instance_line, resolve_from_response
 from app.core.request_meta import (
+    classify_request,
     compute_prefill,
     extract_group,
     extract_session,
     is_agent_hint_enabled,
     normalize_req_id,
+    parse_session_id,
 )
 from app.db import compare_stats, init_db, insert_log, query_logs, update_log_instance
 
@@ -68,6 +70,16 @@ def test_agent_hint_switch_and_prefill():
     assert compute_prefill(None, 10) is None
 
 
+def test_parse_session_id_and_classify():
+    cfg = Config()
+    p = parse_session_id("LOAD-FA2XR1-R2-customer-identity-review", cfg)
+    assert p == {"run": "FA2XR1", "round": "R2", "skill": "customer-identity-review"}
+    assert parse_session_id("SESS-COFF1-3", cfg) == {}
+    assert classify_request({"messages": [{"role": "user", "content": "x"}]}) == "generation"
+    assert classify_request({"messages": [], "agent_hint": {"session_id": "s"}}) == "manage"
+    assert classify_request({"messages": []}, "preflight-abc") == "preflight"
+
+
 def test_normalize_req_id():
     assert normalize_req_id("chatcmpl-abc123") == "abc123"
     assert normalize_req_id("cmpl-xyz") == "xyz"
@@ -107,7 +119,7 @@ def _insert(rows):
         data = {
             "ts": datetime.utcnow().isoformat(),
             "model": "m",
-            "status_code": 200,
+            "status_code": r.get("status_code", 200),
             "latency_ms": r.get("latency_ms", 100),
             "ttft_ms": r.get("ttft_ms", 50),
             "is_stream": True,
@@ -119,6 +131,10 @@ def _insert(rows):
             "session_id": r.get("session_id"),
             "session_source": r.get("session_source", "prompt_regex"),
             "experiment_group": r.get("experiment_group"),
+            "run_tag": r.get("run_tag"),
+            "round_tag": r.get("round_tag"),
+            "skill_tag": r.get("skill_tag"),
+            "request_kind": r.get("request_kind", "generation"),
             "agent_hint_enabled": r.get("agent_hint_enabled", False),
             "instance_id": r.get("instance_id"),
             "upstream_request_id": r.get("upstream_request_id"),
@@ -150,6 +166,31 @@ def test_compare_and_filters(db):
 
     items = query_logs(experiment_group="OFF")["items"]
     assert len(items) == 2
+
+
+def test_compare_scope_excludes_manage_and_errors_from_latency(db):
+    _insert([
+        {"skill_tag": "A", "request_kind": "generation", "latency_ms": 100, "status_code": 200},
+        {"skill_tag": "A", "request_kind": "generation", "latency_ms": 900, "status_code": 500},
+        {"skill_tag": "A", "request_kind": "manage", "latency_ms": 5, "status_code": 200},
+        {"skill_tag": "B", "request_kind": "generation", "latency_ms": 200, "status_code": 200},
+    ])
+    res = compare_stats(group_by="skill_tag", hours=24)
+    by = {g["group"]: g for g in res["groups"]}
+    assert "unknown" not in by  # manage excluded by default
+    assert by["A"]["requests"] == 2
+    assert by["A"]["errors"] == 1
+    assert by["A"]["error_rate"] == 50.0
+    assert by["A"]["latency_ms"]["avg"] == 100.0  # 错误请求不计入延迟分布
+    assert by["B"]["latency_ms"]["avg"] == 200.0
+
+    incl = compare_stats(group_by="skill_tag", hours=24, include_errors=True)
+    by2 = {g["group"]: g for g in incl["groups"]}
+    assert by2["A"]["latency_ms"]["avg"] == 500.0  # (100+900)/2
+
+    mg = compare_stats(group_by="skill_tag", hours=24, include_manage=True)
+    total = sum(g["requests"] for g in mg["groups"])
+    assert total == 4
 
 
 def test_update_log_instance(db):

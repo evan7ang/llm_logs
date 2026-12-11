@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import admin, logs, proxy
 from app.config import get_config_manager
+from app.core.instance_resolver import instance_resolver
 from app.db import init_db
 
 logging.basicConfig(
@@ -26,9 +27,12 @@ async def lifespan(app: FastAPI):
     cfg = cfg_mgr.load()
     init_db(cfg.logging.db_path)
     cfg_mgr.start_watcher()
+    # 启动即开始跟随实例调度日志（避免首个请求错过 req_id -> instance）
+    instance_resolver.start(cfg.instance_resolve)
     logger.info("LLM Gateway 启动完成 -> http://%s:%d", cfg.server.host, cfg.server.port)
     logger.info("前台面板: http://%s:%d/  |  转发端点: /v1/chat/completions", cfg.server.host, cfg.server.port)
     yield
+    instance_resolver.stop()
     await cfg_mgr.stop_watcher()
     logger.info("LLM Gateway 已停止")
 

@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS request_logs (
     parent_session_id TEXT,
     session_source TEXT,
     experiment_group TEXT,
+    run_tag TEXT,
+    round_tag TEXT,
+    skill_tag TEXT,
+    request_kind TEXT,
     agent_hint_enabled INTEGER DEFAULT 0,
     upstream_request_id TEXT,
     instance_id INTEGER,
@@ -74,6 +78,10 @@ def init_db(path: str) -> None:
             "parent_session_id": "TEXT",
             "session_source": "TEXT",
             "experiment_group": "TEXT",
+            "run_tag": "TEXT",
+            "round_tag": "TEXT",
+            "skill_tag": "TEXT",
+            "request_kind": "TEXT",
             "agent_hint_enabled": "INTEGER",
             "upstream_request_id": "TEXT",
             "instance_id": "INTEGER",
@@ -107,12 +115,13 @@ def insert_log(data: dict[str, Any]) -> int:
         cur = conn.execute(
             """INSERT INTO request_logs
             (ts, source_ip, route_name, session_id, parent_session_id, session_source,
-             experiment_group, agent_hint_enabled, upstream_request_id, instance_id,
+             experiment_group, run_tag, round_tag, skill_tag, request_kind,
+             agent_hint_enabled, upstream_request_id, instance_id,
              upstream_url, method, path, model,
              status_code, latency_ms, ttft_ms, is_stream, prompt_tokens, completion_tokens,
              total_tokens, cached_tokens, reasoning_tokens, prefill_tokens,
              request_body, response_body, reasoning, error, client_disconnected, user_agent)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 data.get("ts") or datetime.utcnow().isoformat(),
                 data.get("source_ip"),
@@ -121,6 +130,10 @@ def insert_log(data: dict[str, Any]) -> int:
                 data.get("parent_session_id"),
                 data.get("session_source"),
                 data.get("experiment_group"),
+                data.get("run_tag"),
+                data.get("round_tag"),
+                data.get("skill_tag"),
+                data.get("request_kind"),
                 1 if data.get("agent_hint_enabled") else 0,
                 data.get("upstream_request_id"),
                 data.get("instance_id"),
@@ -168,6 +181,10 @@ def query_logs(
     session_id: Optional[str] = None,
     session_source: Optional[str] = None,
     experiment_group: Optional[str] = None,
+    run_tag: Optional[str] = None,
+    round_tag: Optional[str] = None,
+    skill_tag: Optional[str] = None,
+    request_kind: Optional[str] = None,
     agent_hint_enabled: Optional[bool] = None,
     instance_id: Optional[int] = None,
     start: Optional[str] = None,
@@ -199,6 +216,18 @@ def query_logs(
     if experiment_group:
         where.append("experiment_group = ?")
         params.append(experiment_group)
+    if run_tag:
+        where.append("run_tag = ?")
+        params.append(run_tag)
+    if round_tag:
+        where.append("round_tag = ?")
+        params.append(round_tag)
+    if skill_tag:
+        where.append("skill_tag = ?")
+        params.append(skill_tag)
+    if request_kind:
+        where.append("request_kind = ?")
+        params.append(request_kind)
     if agent_hint_enabled is not None:
         where.append("CAST(agent_hint_enabled AS INTEGER) = ?")
         params.append(1 if agent_hint_enabled else 0)
@@ -224,7 +253,8 @@ def query_logs(
         total = conn.execute(f"SELECT COUNT(*) FROM request_logs{where_sql}", params).fetchone()[0]
         rows = conn.execute(
             f"""SELECT id, ts, source_ip, route_name, session_id, parent_session_id, session_source,
-                      experiment_group, agent_hint_enabled, upstream_request_id, instance_id,
+                      experiment_group, run_tag, round_tag, skill_tag, request_kind,
+                      agent_hint_enabled, upstream_request_id, instance_id,
                       upstream_url, method, path, model,
                       status_code, latency_ms, ttft_ms, is_stream, prompt_tokens, completion_tokens,
                       total_tokens, cached_tokens, reasoning_tokens, prefill_tokens,
@@ -246,7 +276,8 @@ def export_logs(limit: int = 100) -> list[dict]:
     try:
         rows = conn.execute(
             """SELECT id, ts, source_ip, route_name, session_id, parent_session_id, session_source,
-                      experiment_group, agent_hint_enabled, upstream_request_id, instance_id,
+                      experiment_group, run_tag, round_tag, skill_tag, request_kind,
+                      agent_hint_enabled, upstream_request_id, instance_id,
                       upstream_url, method, path, model, status_code, latency_ms, ttft_ms,
                       is_stream, prompt_tokens, completion_tokens, total_tokens,
                       cached_tokens, reasoning_tokens, prefill_tokens, request_body, response_body,
@@ -333,7 +364,20 @@ _GROUP_COLUMNS = {
     "agent_hint_enabled": "CASE WHEN CAST(agent_hint_enabled AS INTEGER)=1 THEN 'hint_on' ELSE 'hint_off' END",
     "instance_id": "COALESCE(CAST(instance_id AS TEXT), 'unknown')",
     "session_source": "COALESCE(NULLIF(session_source, ''), 'none')",
+    "run_tag": "COALESCE(NULLIF(run_tag, ''), 'unknown')",
+    "round_tag": "COALESCE(NULLIF(round_tag, ''), 'unknown')",
+    "skill_tag": "COALESCE(NULLIF(skill_tag, ''), 'unknown')",
+    "request_kind": "COALESCE(NULLIF(request_kind, ''), 'unknown')",
 }
+
+
+def _parse_ts(v):
+    if not v:
+        return None
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", ""))
+    except ValueError:
+        return None
 
 
 def compare_stats(
@@ -344,8 +388,14 @@ def compare_stats(
     hours: int = 24,
     source_ip: Optional[str] = None,
     model: Optional[str] = None,
+    include_manage: bool = False,
+    include_errors: bool = False,
 ) -> dict:
-    """按维度聚合对照指标（延迟/首Token 分位数、token、缓存命中、实例分布等）。"""
+    """按维度聚合对照指标（延迟/首Token 分位数、吞吐、token、缓存命中、实例分布等）。
+
+    默认口径：仅数据面 generation 请求；错误率按该口径全部请求计；
+    延迟/首Token 分位数只用成功请求（include_errors=True 时纳入错误请求）。
+    """
     col = _GROUP_COLUMNS.get(group_by)
     if col is None:
         raise ValueError(f"不支持的 group_by: {group_by}")
@@ -367,12 +417,14 @@ def compare_stats(
     if model:
         where.append("model = ?")
         params.append(model)
+    if not include_manage:
+        where.append("COALESCE(NULLIF(request_kind, ''), 'generation') = 'generation'")
     where_sql = (" WHERE " + " AND ".join(where)) if where else ""
 
     conn = _conn()
     try:
         rows = conn.execute(
-            f"""SELECT {col} AS grp, session_id, latency_ms, ttft_ms,
+            f"""SELECT {col} AS grp, ts, session_id, latency_ms, ttft_ms,
                        prompt_tokens, completion_tokens, total_tokens, cached_tokens,
                        prefill_tokens, status_code, instance_id
                 FROM request_logs{where_sql}""",
@@ -389,34 +441,51 @@ def compare_stats(
             "_sessions": set(), "_lat": [], "_ttft": [],
             "prompt_tokens": 0.0, "completion_tokens": 0.0, "total_tokens": 0.0,
             "cached_tokens": 0.0, "prefill_tokens": 0.0, "instances": {},
+            "_tmin": None, "_tmax": None,
         })
         b["requests"] += 1
         if r["session_id"]:
             b["_sessions"].add(r["session_id"])
-        if r["status_code"] is None or _num(r["status_code"]) >= 400:
+        is_err = r["status_code"] is None or _num(r["status_code"]) >= 400
+        if is_err:
             b["errors"] += 1
-        if r["latency_ms"] is not None:
-            b["_lat"].append(_num(r["latency_ms"]))
-        if r["ttft_ms"] is not None:
-            b["_ttft"].append(_num(r["ttft_ms"]))
+        if include_errors or not is_err:
+            if r["latency_ms"] is not None:
+                b["_lat"].append(_num(r["latency_ms"]))
+            if r["ttft_ms"] is not None:
+                b["_ttft"].append(_num(r["ttft_ms"]))
         for k in ("prompt_tokens", "completion_tokens", "total_tokens",
                   "cached_tokens", "prefill_tokens"):
             b[k] += _num(r[k])
         inst = r["instance_id"]
         ik = str(int(inst)) if inst is not None and str(inst) != "" else "unknown"
         b["instances"][ik] = b["instances"].get(ik, 0) + 1
+        ts = _parse_ts(r["ts"])
+        if ts is not None:
+            if b["_tmin"] is None or ts < b["_tmin"]:
+                b["_tmin"] = ts
+            if b["_tmax"] is None or ts > b["_tmax"]:
+                b["_tmax"] = ts
 
     groups = []
     for g, b in buckets.items():
         lat = b.pop("_lat")
         ttft = b.pop("_ttft")
         sessions = b.pop("_sessions")
+        tmin, tmax = b.pop("_tmin"), b.pop("_tmax")
+        duration = (tmax - tmin).total_seconds() if tmin and tmax else 0.0
         prompt = b["prompt_tokens"]
         groups.append({
             **b,
             "sessions": len(sessions),
             "error_rate": round(b["errors"] / b["requests"] * 100, 2) if b["requests"] else 0.0,
             "cache_hit_ratio": round(b["cached_tokens"] / prompt * 100, 2) if prompt else 0.0,
+            "prefill_ratio": round(b["prefill_tokens"] / prompt * 100, 2) if prompt else 0.0,
+            "start_ts": tmin.isoformat() if tmin else None,
+            "end_ts": tmax.isoformat() if tmax else None,
+            "duration_s": round(duration, 2),
+            "rps": round(b["requests"] / duration, 3) if duration > 0 else 0.0,
+            "tokens_per_s": round(b["total_tokens"] / duration, 2) if duration > 0 else 0.0,
             "latency_ms": {
                 "avg": round(sum(lat) / len(lat), 1) if lat else 0.0,
                 "p50": round(_pct(lat, 50), 1), "p90": round(_pct(lat, 90), 1),
@@ -430,6 +499,7 @@ def compare_stats(
         })
     groups.sort(key=lambda x: x["requests"], reverse=True)
     return {"group_by": group_by, "start": start, "end": end, "hours": hours,
+            "include_manage": include_manage, "include_errors": include_errors,
             "groups": groups}
 
 
